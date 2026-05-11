@@ -80,10 +80,58 @@ def normalize_detail_date(text: str) -> Optional[str]:
 
 
 def parse_detail_rows(html: str) -> List[Dict[str, int]]:
+    print(f"  [DEBUG] parse_detail_rows called, html length: {len(html)}", flush=True)
     soup = BeautifulSoup(html, "html.parser")
     parsed: List[Dict[str, int]] = []
+    
+    table = soup.select_one("table.type_1")
+    if not table:
+        return []
 
-    for tr in soup.select("table.type_1 tr"):
+    # Find headers to determine indices
+    header_cells = table.select("th")
+    header_texts = [cell.get_text(strip=True) for cell in header_cells]
+    
+    # Default indices as fallback
+    idx = {
+        "individual": 1,
+        "foreign": 2,
+        "institution": 3,
+        "financialInvestment": 4,
+        "insurance": 5,
+        "investmentTrust": 6,
+        "bank": 7,
+        "otherFinancial": 8,
+        "pension": 9,
+        "otherCorporation": 10
+    }
+    
+    # Mapping table for header text to keys
+    mapping = {
+        "개인": "individual",
+        "외국인": "foreign",
+        "기관계": "institution",
+        "금융투자": "financialInvestment",
+        "보험": "insurance",
+        "투신": "investmentTrust",
+        "은행": "bank",
+        "기타금융": "otherFinancial",
+        "연기금": "pension",
+        "기타법인": "otherCorporation"
+    }
+
+    # Identify actual indices from headers
+    rows = table.find_all("tr")
+    for r_idx, tr in enumerate(rows):
+        cells = tr.find_all(["th", "td"])
+        for c_idx, cell in enumerate(cells):
+            txt = cell.get_text(strip=True)
+            if txt in mapping:
+                idx[mapping[txt]] = c_idx
+    
+    print(f"  [DEBUG] Column indices: {idx}", flush=True)
+
+    for tr in rows:
         cols = [td.get_text(strip=True) for td in tr.select("td")]
         if len(cols) < 11 or "." not in cols[0]:
             continue
@@ -92,21 +140,14 @@ def parse_detail_rows(html: str) -> List[Dict[str, int]]:
         if not date:
             continue
 
-        parsed.append(
-            {
-                "date": date,
-                "individual": parse_number(cols[1]),
-                "foreign": parse_number(cols[2]),
-                "institution": parse_number(cols[3]),
-                "financialInvestment": parse_number(cols[4]),
-                "insurance": parse_number(cols[5]),
-                "investmentTrust": parse_number(cols[6]),
-                "bank": parse_number(cols[7]),
-                "otherFinancial": parse_number(cols[8]),
-                "pension": parse_number(cols[9]),
-                "otherCorporation": parse_number(cols[10]),
-            }
-        )
+        row_data = {"date": date}
+        for key, col_idx in idx.items():
+            if col_idx < len(cols):
+                row_data[key] = parse_number(cols[col_idx])
+            else:
+                row_data[key] = 0
+        
+        parsed.append(row_data)
 
     return parsed
 
@@ -115,7 +156,7 @@ def fetch_detail_trend_map(max_pages: int, min_date: str) -> Dict[str, Dict[str,
     detail_map: Dict[str, Dict[str, int]] = {}
 
     for page in range(1, max_pages + 1):
-        params = {"bizdate": "215600", "sosok": "", "page": page}
+        params = {"bizdate": "215600", "sosok": "01", "page": page}
         
         # ?ъ떆??濡쒖쭅
         for attempt in range(MAX_RETRIES):
@@ -133,8 +174,10 @@ def fetch_detail_trend_map(max_pages: int, min_date: str) -> Dict[str, Dict[str,
 
         rows = parse_detail_rows(response.text)
         if not rows:
+            print(f"  [INFO] No data found on page {page}. Stopping.", flush=True)
             break
 
+        print(f"  [INFO] Fetched page {page} ({len(rows)} rows)", flush=True)
         for row in rows:
             date = row["date"]
             if date < min_date:
@@ -172,7 +215,7 @@ def fetch_kospi_close_map(max_pages: int, min_date: str) -> Dict[str, float]:
     for page in range(1, max_pages + 1):
         params = {"code": "KOSPI", "page": page}
         
-        # ?ъ떆??濡쒖쭅
+        # 재시도 로직
         for attempt in range(MAX_RETRIES):
             try:
                 response = requests.get(KOSPI_INDEX_URL, headers=HEADERS, params=params, timeout=REQUEST_TIMEOUT)
@@ -180,16 +223,18 @@ def fetch_kospi_close_map(max_pages: int, min_date: str) -> Dict[str, float]:
                 break
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
                 if attempt < MAX_RETRIES - 1:
-                    print(f"  [WARN] ?ъ떆??{attempt + 1}/{MAX_RETRIES} (KOSPI ?섏씠吏 {page})")
+                    print(f"  [WARN] Retrying {attempt + 1}/{MAX_RETRIES} (KOSPI Page {page})", flush=True)
                     continue
                 else:
-                    print(f"  [ERROR] KOSPI 理쒕? ?ъ떆???잛닔 珥덇낵 (?섏씠吏 {page}): {e}")
+                    print(f"  [ERROR] KOSPI Max retries exceeded (Page {page}): {e}", flush=True)
                     return close_map
 
         rows = parse_kospi_rows(response.text)
         if not rows:
+            print(f"  [INFO] No KOSPI data found on page {page}. Stopping.", flush=True)
             break
 
+        print(f"  [INFO] Fetched KOSPI page {page} ({len(rows)} rows)", flush=True)
         for date, close in rows:
             if date < min_date:
                 continue

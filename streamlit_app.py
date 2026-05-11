@@ -178,6 +178,12 @@ except Exception as exc:
 inject_backend_data = os.getenv("INJECT_BACKEND_DATA", "true").lower() in {"1", "true", "yes"}
 if inject_backend_data and data_payload and data_payload.get("data"):
     try:
+        # Diagnostic: Check 2025-09-26 data before injection
+        target_date = "2025-09-26"
+        sample = next((d for d in data_payload.get("data", []) if d.get("date") == target_date), None)
+        if sample:
+            print(f"[DIAGNOSTIC] Date: {target_date}, FI: {sample.get('financialInvestment')}, Inst: {sample.get('institution')}")
+        
         injection_script = f"<script>window.BACKEND_DATA = {json.dumps(data_payload, ensure_ascii=False)};</script>"
         html = html.replace("<head>", f"<head>{injection_script}", 1)
     except Exception as exc:
