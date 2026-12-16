@@ -1,49 +1,85 @@
 #!/usr/bin/env python3
 import json
 import os
-import re
-from datetime import datetime
+import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-from bs4 import BeautifulSoup
 
-DETAIL_TREND_URL = "https://finance.naver.com/sise/investorDealTrendDay.nhn"
-KOSPI_INDEX_URL = "https://finance.naver.com/sise/sise_index_day.nhn"
+MARKET_TREND_DAILY_URL = "https://stock.naver.com/api/domestic/market/trend/daily"
+KOSPI_DAILY_PRICES_URL = "https://stock.naver.com/api/stockSecurity/indices/v2/domestic/KOSPI/daily-prices"
 HISTORICAL_START_DATE = "1997-01-01"
+KNOWN_EARLIEST_DATA_DATE = "1997-05-01"
+KNOWN_EARLIEST_KOSPI_DATE = "1997-06-15"
 BOOTSTRAP_MAX_PAGES = 1200
-RECENT_REFRESH_PAGES = 20
+RECENT_LOOKBACK_DAYS = 30
+STARTUP_LOOKBACK_DAYS = 7
+TREND_PAGE_SIZE = 200
+STARTUP_TREND_PAGE_SIZE = 50
+KOSPI_PAGE_SIZE = 100
+STARTUP_KOSPI_PAGE_SIZE = 50
+EOK_WON = 100_000_000
+
+KST = timezone(timedelta(hours=9))
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Referer": "https://finance.naver.com/sise/",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://stock.naver.com/market/stock/kr/trend/trader",
+    "Accept": "application/json, text/plain, */*",
 }
 
-# ?ㅽ듃?뚰겕 ?ㅼ젙
 DEFAULT_REQUEST_TIMEOUT = 30
 DEFAULT_MAX_RETRIES = 3
 STARTUP_REQUEST_TIMEOUT = 8
 STARTUP_MAX_RETRIES = 1
-STARTUP_RECENT_PAGES = 3
 
 UPDATE_MODE = os.getenv("UPDATE_LATEST_MODE", "").strip().lower()
 IS_STARTUP_MODE = UPDATE_MODE == "startup"
 REQUEST_TIMEOUT = STARTUP_REQUEST_TIMEOUT if IS_STARTUP_MODE else DEFAULT_REQUEST_TIMEOUT
 MAX_RETRIES = STARTUP_MAX_RETRIES if IS_STARTUP_MODE else DEFAULT_MAX_RETRIES
 
+INVESTOR_FIELDS = [
+    "individual",
+    "foreign",
+    "institution",
+    "financialInvestment",
+    "insurance",
+    "investmentTrust",
+    "bank",
+    "otherFinancial",
+    "pension",
+    "otherCorporation",
+]
 
-def parse_number(value: Optional[str]) -> int:
-    if value is None:
-        return 0
-    normalized = str(value).replace(",", "").replace("+", "").strip()
-    if normalized == "":
-        return 0
-    try:
-        return int(float(normalized))
-    except ValueError:
-        return 0
+# Maps Naver stock.naver.com investorGubun codes to output fields.
+GUBUN_TO_FIELD = {
+    "8000": "individual",
+    "9000": "foreign",
+    "9001": "foreign",
+    "1000": "financialInvestment",
+    "2000": "insurance",
+    "3000": "investmentTrust",
+    "3100": "investmentTrust",
+    "4000": "bank",
+    "5000": "otherFinancial",
+    "6000": "pension",
+    "7000": "pension",
+    "7100": "otherCorporation",
+}
+
+INSTITUTION_SUBFIELDS = (
+    "financialInvestment",
+    "insurance",
+    "investmentTrust",
+    "bank",
+    "otherFinancial",
+    "pension",
+)
 
 
 def parse_float(value: Optional[str]) -> Optional[float]:
@@ -58,238 +94,216 @@ def parse_float(value: Optional[str]) -> Optional[float]:
         return None
 
 
+def now_kst() -> datetime:
+    return datetime.now(KST)
+
+
 def format_kst_now() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return now_kst().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def normalize_detail_date(text: str) -> Optional[str]:
-    # finance.naver.com date format can be either "26.02.27" or "2026.02.27"
-    stripped = text.strip()
-    m4 = re.match(r"^(\d{4})\.(\d{2})\.(\d{2})$", stripped)
-    if m4:
-        yyyy, mm, dd = m4.groups()
-        return f"{yyyy}-{mm}-{dd}"
-
-    m2 = re.match(r"^(\d{2})\.(\d{2})\.(\d{2})$", stripped)
-    if not m2:
+def normalize_yyyymmdd(value: Optional[str]) -> Optional[str]:
+    if not value:
         return None
-    yy, mm, dd = m2.groups()
-    yy_num = int(yy)
-    year = 1900 + yy_num if yy_num >= 90 else 2000 + yy_num
-    return f"{year:04d}-{mm}-{dd}"
+    digits = value.strip()
+    if len(digits) == 8 and digits.isdigit():
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    if len(digits) == 10 and digits[4] == "-" and digits[7] == "-":
+        return digits
+    return None
 
 
-def parse_detail_rows(html: str) -> List[Dict[str, int]]:
-    print(f"  [DEBUG] parse_detail_rows called, html length: {len(html)}", flush=True)
-    soup = BeautifulSoup(html, "html.parser")
-    parsed: List[Dict[str, int]] = []
-    
-    table = soup.select_one("table.type_1")
-    if not table:
-        return []
-
-    # Find headers to determine indices
-    header_cells = table.select("th")
-    header_texts = [cell.get_text(strip=True) for cell in header_cells]
-    
-    # Default indices as fallback
-    idx = {
-        "individual": 1,
-        "foreign": 2,
-        "institution": 3,
-        "financialInvestment": 4,
-        "insurance": 5,
-        "investmentTrust": 6,
-        "bank": 7,
-        "otherFinancial": 8,
-        "pension": 9,
-        "otherCorporation": 10
-    }
-    
-    # Mapping table for header text to keys
-    mapping = {
-        "개인": "individual",
-        "외국인": "foreign",
-        "기관계": "institution",
-        "금융투자": "financialInvestment",
-        "보험": "insurance",
-        "투신": "investmentTrust",
-        "은행": "bank",
-        "기타금융": "otherFinancial",
-        "연기금": "pension",
-        "기타법인": "otherCorporation"
-    }
-
-    # Identify actual indices from headers
-    rows = table.find_all("tr")
-    for r_idx, tr in enumerate(rows):
-        cells = tr.find_all(["th", "td"])
-        for c_idx, cell in enumerate(cells):
-            txt = cell.get_text(strip=True)
-            if txt in mapping:
-                idx[mapping[txt]] = c_idx
-    
-    print(f"  [DEBUG] Column indices: {idx}", flush=True)
-
-    for tr in rows:
-        cols = [td.get_text(strip=True) for td in tr.select("td")]
-        if len(cols) < 11 or "." not in cols[0]:
-            continue
-
-        date = normalize_detail_date(cols[0])
-        if not date:
-            continue
-
-        row_data = {"date": date}
-        for key, col_idx in idx.items():
-            if col_idx < len(cols):
-                row_data[key] = parse_number(cols[col_idx])
+def request_json(url: str, params: Dict[str, Any], label: str) -> Optional[Any]:
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = requests.get(url, headers=HEADERS, params=params, timeout=REQUEST_TIMEOUT)
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as exc:
+            if attempt < MAX_RETRIES - 1:
+                print(f"  [WARN] Retry {attempt + 1}/{MAX_RETRIES} ({label}): {exc}", flush=True)
             else:
-                row_data[key] = 0
-        
-        parsed.append(row_data)
-
-    return parsed
+                print(f"  [ERROR] Max retries exceeded ({label}): {exc}", flush=True)
+                return None
+    return None
 
 
-def fetch_detail_trend_map(max_pages: int, min_date: str) -> Dict[str, Dict[str, int]]:
-    detail_map: Dict[str, Dict[str, int]] = {}
+def parse_trend_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    date = normalize_yyyymmdd(item.get("bizdate"))
+    if not date:
+        return None
 
-    for page in range(1, max_pages + 1):
-        params = {"bizdate": "215600", "sosok": "01", "page": page}
-        
-        # ?ъ떆??濡쒖쭅
-        for attempt in range(MAX_RETRIES):
-            try:
-                response = requests.get(DETAIL_TREND_URL, headers=HEADERS, params=params, timeout=REQUEST_TIMEOUT)
-                response.raise_for_status()
-                break
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                if attempt < MAX_RETRIES - 1:
-                    print(f"  [WARN] ?ъ떆??{attempt + 1}/{MAX_RETRIES} (?섏씠吏 {page})")
-                    continue
-                else:
-                    print(f"  [ERROR] 理쒕? ?ъ떆???잛닔 珥덇낵 (?섏씠吏 {page}): {e}")
-                    return detail_map
+    raw_sums: Dict[str, int] = {field: 0 for field in INVESTOR_FIELDS}
+    for entry in item.get("netAmounts") or []:
+        gubun = str(entry.get("investorGubun", "")).strip()
+        field = GUBUN_TO_FIELD.get(gubun)
+        if not field:
+            continue
+        try:
+            diff_won = int(float(entry.get("diffValue") or 0))
+        except (TypeError, ValueError):
+            diff_won = 0
+        raw_sums[field] += diff_won
 
-        rows = parse_detail_rows(response.text)
-        if not rows:
-            print(f"  [INFO] No data found on page {page}. Stopping.", flush=True)
+    institution_won = sum(raw_sums[field] for field in INSTITUTION_SUBFIELDS)
+    row: Dict[str, Any] = {"date": date}
+    for field in INVESTOR_FIELDS:
+        if field == "institution":
+            row[field] = round(institution_won / EOK_WON)
+        else:
+            row[field] = round(raw_sums[field] / EOK_WON)
+    return row
+
+
+def fetch_detail_trend_map(max_pages: int, min_date: str, page_size: int = TREND_PAGE_SIZE) -> Dict[str, Dict[str, Any]]:
+    detail_map: Dict[str, Dict[str, Any]] = {}
+    bizdate = now_kst().strftime("%Y%m%d")
+
+    for page_idx in range(max_pages):
+        params = {
+            "tradeType": "KRX",
+            "marketType": "KOSPI",
+            "bizdate": bizdate,
+            "startIdx": page_idx,
+            "pageSize": page_size,
+        }
+        payload = request_json(MARKET_TREND_DAILY_URL, params, f"trend page {page_idx + 1}")
+        if not isinstance(payload, dict):
             break
 
-        print(f"  [INFO] Fetched page {page} ({len(rows)} rows)", flush=True)
-        for row in rows:
-            date = row["date"]
-            if date < min_date:
-                continue
-            detail_map[date] = row
+        content = payload.get("content") or []
+        if not content:
+            print(f"  [INFO] No trend data found on page {page_idx + 1}. Stopping.", flush=True)
+            break
 
-        oldest_on_page = rows[-1]["date"]
-        if oldest_on_page < min_date:
+        parsed_rows = [row for row in (parse_trend_item(item) for item in content) if row is not None]
+        if not parsed_rows:
+            break
+
+        print(f"  [INFO] Fetched trend page {page_idx + 1} ({len(parsed_rows)} rows)", flush=True)
+        for row in parsed_rows:
+            if row["date"] >= min_date:
+                detail_map[row["date"]] = row
+
+        oldest_on_page = min(row["date"] for row in parsed_rows)
+        if oldest_on_page < min_date or payload.get("last"):
             break
 
     return detail_map
 
 
-def parse_kospi_rows(html: str) -> List[Tuple[str, float]]:
-    soup = BeautifulSoup(html, "html.parser")
-    parsed: List[Tuple[str, float]] = []
-
-    for tr in soup.select("table.type_1 tr"):
-        cols = [td.get_text(strip=True) for td in tr.select("td")]
-        if len(cols) < 2 or "." not in cols[0]:
-            continue
-
-        date = normalize_detail_date(cols[0])
-        close = parse_float(cols[1])
-        if not date or close is None:
-            continue
-        parsed.append((date, round(close, 2)))
-
-    return parsed
-
-
-def fetch_kospi_close_map(max_pages: int, min_date: str) -> Dict[str, float]:
+def fetch_kospi_close_map(max_pages: int, min_date: str, page_size: int = KOSPI_PAGE_SIZE) -> Dict[str, float]:
     close_map: Dict[str, float] = {}
+    cursor: Optional[str] = None
 
-    for page in range(1, max_pages + 1):
-        params = {"code": "KOSPI", "page": page}
-        
-        # 재시도 로직
-        for attempt in range(MAX_RETRIES):
-            try:
-                response = requests.get(KOSPI_INDEX_URL, headers=HEADERS, params=params, timeout=REQUEST_TIMEOUT)
-                response.raise_for_status()
-                break
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                if attempt < MAX_RETRIES - 1:
-                    print(f"  [WARN] Retrying {attempt + 1}/{MAX_RETRIES} (KOSPI Page {page})", flush=True)
-                    continue
-                else:
-                    print(f"  [ERROR] KOSPI Max retries exceeded (Page {page}): {e}", flush=True)
-                    return close_map
+    for page_num in range(1, max_pages + 1):
+        params: Dict[str, Any] = {"size": page_size}
+        if cursor:
+            params["cursor"] = cursor
 
-        rows = parse_kospi_rows(response.text)
-        if not rows:
-            print(f"  [INFO] No KOSPI data found on page {page}. Stopping.", flush=True)
+        payload = request_json(KOSPI_DAILY_PRICES_URL, params, f"KOSPI page {page_num}")
+        if not isinstance(payload, dict):
             break
 
-        print(f"  [INFO] Fetched KOSPI page {page} ({len(rows)} rows)", flush=True)
-        for date, close in rows:
-            if date < min_date:
-                continue
-            close_map[date] = close
+        items = payload.get("items") or []
+        if not items:
+            print(f"  [INFO] No KOSPI data found on page {page_num}. Stopping.", flush=True)
+            break
 
-        oldest_on_page = rows[-1][0]
-        if oldest_on_page < min_date:
+        parsed: List[Tuple[str, float]] = []
+        for item in items:
+            date = normalize_yyyymmdd(item.get("tradingDateKst"))
+            close = parse_float(item.get("closingPrice"))
+            if date and close is not None:
+                parsed.append((date, round(close, 2)))
+
+        if not parsed:
+            break
+
+        print(f"  [INFO] Fetched KOSPI page {page_num} ({len(parsed)} rows)", flush=True)
+        for date, close in parsed:
+            if date >= min_date:
+                close_map[date] = close
+
+        oldest_on_page = min(date for date, _ in parsed)
+        cursor = payload.get("cursor")
+        if oldest_on_page < min_date or not payload.get("hasNext") or not cursor:
             break
 
     return close_map
 
 
-def load_existing_data(path: Path) -> Tuple[Dict[str, Dict[str, Any]], Optional[str], bool, Optional[str]]:
+def is_corrupted_mapping_row(row: Dict[str, Any]) -> bool:
+    """Detect rows affected by the legacy 2-row header parsing bug."""
+    return (
+        int(row.get("individual", 0)) != 0
+        and int(row.get("insurance", 0)) == int(row.get("individual", 0))
+        and int(row.get("financialInvestment", 0)) == 0
+    )
+
+
+def load_existing_data(
+    path: Path,
+) -> Tuple[Dict[str, Dict[str, Any]], Optional[str], Optional[str], Optional[str], Optional[str]]:
     if not path.exists():
-        return {}, None, True, None
+        return {}, None, None, None, None
 
     payload = json.loads(path.read_text(encoding="utf-8"))
     rows = payload.get("data", [])
     if not isinstance(rows, list):
-        return {}, None, True, None
+        return {}, None, None, None, None
 
     row_map: Dict[str, Dict[str, Any]] = {}
-    missing_kospi = False
     earliest_kospi_existing: Optional[str] = None
+    earliest_corrupted: Optional[str] = None
+
     for row in rows:
         date = row.get("date")
         if not isinstance(date, str):
             continue
         kospi_close_raw = row.get("kospiClose")
         kospi_close = parse_float(str(kospi_close_raw)) if kospi_close_raw is not None else None
-        if kospi_close is None:
-            missing_kospi = True
-        else:
-            if earliest_kospi_existing is None or date < earliest_kospi_existing:
-                earliest_kospi_existing = date
-        row_map[date] = {
+        if kospi_close is not None and (earliest_kospi_existing is None or date < earliest_kospi_existing):
+            earliest_kospi_existing = date
+
+        clean_row: Dict[str, Any] = {
             "date": date,
-            "individual": int(row.get("individual", 0)),
-            "foreign": int(row.get("foreign", 0)),
-            "institution": int(row.get("institution", 0)),
-            "financialInvestment": int(row.get("financialInvestment", 0)),
-            "insurance": int(row.get("insurance", 0)),
-            "investmentTrust": int(row.get("investmentTrust", 0)),
-            "bank": int(row.get("bank", 0)),
-            "otherFinancial": int(row.get("otherFinancial", 0)),
-            "pension": int(row.get("pension", 0)),
-            "otherCorporation": int(row.get("otherCorporation", 0)),
+            **{field: int(row.get(field, 0)) for field in INVESTOR_FIELDS},
             "kospiClose": round(kospi_close, 2) if kospi_close is not None else None,
         }
+        if is_corrupted_mapping_row(clean_row) and (earliest_corrupted is None or date < earliest_corrupted):
+            earliest_corrupted = date
+        row_map[date] = clean_row
 
     if not row_map:
-        return {}, None, True, None
+        return {}, None, None, None, None
 
-    earliest = min(row_map.keys())
-    return row_map, earliest, missing_kospi, earliest_kospi_existing
+    return row_map, min(row_map.keys()), max(row_map.keys()), earliest_kospi_existing, earliest_corrupted
+
+
+def compute_min_fetch_date(
+    latest_existing: Optional[str],
+    earliest_corrupted: Optional[str],
+    needs_backfill: bool,
+) -> str:
+    if needs_backfill or not latest_existing:
+        return HISTORICAL_START_DATE
+
+    lookback = STARTUP_LOOKBACK_DAYS if IS_STARTUP_MODE else RECENT_LOOKBACK_DAYS
+    latest_dt = datetime.strptime(latest_existing, "%Y-%m-%d").date()
+    min_date = (latest_dt - timedelta(days=lookback)).strftime("%Y-%m-%d")
+
+    if not IS_STARTUP_MODE and earliest_corrupted and earliest_corrupted < min_date:
+        min_date = earliest_corrupted
+
+    return max(min_date, HISTORICAL_START_DATE)
+
+
+def sync_static_copies(project_root: Path, source_path: Path) -> None:
+    for subdir in ("dist", "streamlit_static"):
+        target_dir = project_root / subdir
+        if target_dir.is_dir():
+            shutil.copy2(source_path, target_dir / source_path.name)
 
 
 def main() -> None:
@@ -297,56 +311,60 @@ def main() -> None:
     out_path = project_root / "public" / "latest-trading-data.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    existing_map, earliest_existing, missing_kospi, earliest_kospi_existing = load_existing_data(out_path)
+    existing_map, earliest_existing, latest_existing, earliest_kospi_existing, earliest_corrupted = load_existing_data(
+        out_path
+    )
 
-    needs_backfill = not bool(existing_map)
-    if earliest_existing and needs_backfill:
-        earliest_dt = datetime.strptime(earliest_existing, "%Y-%m-%d").date()
-        target_dt = datetime.strptime(HISTORICAL_START_DATE, "%Y-%m-%d").date()
-        # If earliest row is within one week from the target start, treat it as covered.
-        needs_backfill = (earliest_dt - target_dt).days > 7
-    max_pages = BOOTSTRAP_MAX_PAGES if needs_backfill else RECENT_REFRESH_PAGES
-    # Do not force a full KOSPI backfill just because the first legacy rows predate
-    # Naver's available index close history. That made every scheduled refresh crawl
-    # hundreds of old pages and prevented recent chart data from being updated.
-    target_dt = datetime.strptime(HISTORICAL_START_DATE, "%Y-%m-%d").date()
-    kospi_backfill_incomplete = False
-    if earliest_kospi_existing:
-        earliest_kospi_dt = datetime.strptime(earliest_kospi_existing, "%Y-%m-%d").date()
-        # If the first known KOSPI close starts far later than our historical window,
-        # run a one-time deep backfill to fill the missing early section.
-        kospi_backfill_incomplete = (earliest_kospi_dt - target_dt).days > 7
-
+    needs_backfill = not bool(existing_map) or earliest_existing is None or earliest_existing > KNOWN_EARLIEST_DATA_DATE
     needs_kospi_backfill = (
         needs_backfill
         or earliest_kospi_existing is None
-        or kospi_backfill_incomplete
+        or earliest_kospi_existing > KNOWN_EARLIEST_KOSPI_DATE
     )
-    max_pages_kospi = BOOTSTRAP_MAX_PAGES if needs_kospi_backfill else RECENT_REFRESH_PAGES
 
-    # Streamlit startup path must stay responsive.
+    min_trend_date = compute_min_fetch_date(latest_existing, earliest_corrupted, needs_backfill)
+    min_kospi_date = compute_min_fetch_date(latest_existing, None, needs_kospi_backfill)
+
     if IS_STARTUP_MODE:
-        max_pages = STARTUP_RECENT_PAGES
-        max_pages_kospi = STARTUP_RECENT_PAGES
+        max_trend_pages = 1
+        max_kospi_pages = 1
+        trend_page_size = STARTUP_TREND_PAGE_SIZE
+        kospi_page_size = STARTUP_KOSPI_PAGE_SIZE
+    else:
+        max_trend_pages = BOOTSTRAP_MAX_PAGES
+        max_kospi_pages = BOOTSTRAP_MAX_PAGES
+        trend_page_size = TREND_PAGE_SIZE
+        kospi_page_size = KOSPI_PAGE_SIZE
 
-    fetched_map = fetch_detail_trend_map(max_pages=max_pages, min_date=HISTORICAL_START_DATE)
-    kospi_map = fetch_kospi_close_map(max_pages=max_pages_kospi, min_date=HISTORICAL_START_DATE)
+    fetched_map = fetch_detail_trend_map(
+        max_pages=max_trend_pages,
+        min_date=min_trend_date,
+        page_size=trend_page_size,
+    )
+    kospi_map = fetch_kospi_close_map(
+        max_pages=max_kospi_pages,
+        min_date=min_kospi_date,
+        page_size=kospi_page_size,
+    )
+
+    if not fetched_map and not kospi_map:
+        if existing_map:
+            print("  [WARN] No new data fetched from Naver Stock API; keeping existing data.", flush=True)
+            return
+        raise RuntimeError("No investor detail data returned")
+
     all_dates = sorted(set(existing_map.keys()) | set(fetched_map.keys()) | set(kospi_map.keys()))
-    merged_map = {}
+    merged_map: Dict[str, Dict[str, Any]] = {}
     for date in all_dates:
         if date < HISTORICAL_START_DATE:
             continue
-        
+
         row = existing_map.get(date, {}).copy()
         row.update(fetched_map.get(date, {}))
-        
-        # Ensure all fields exist
         row.setdefault("date", date)
-        for field in ["individual", "foreign", "institution", "financialInvestment", 
-                      "insurance", "investmentTrust", "bank", "otherFinancial", 
-                      "pension", "otherCorporation"]:
+        for field in INVESTOR_FIELDS:
             row.setdefault(field, 0)
-        
+
         row["kospiClose"] = kospi_map.get(date, row.get("kospiClose"))
         merged_map[date] = row
 
@@ -368,7 +386,7 @@ def main() -> None:
 
     payload = {
         "meta": {
-            "source": "Naver Finance investor detail + KOSPI close (historical + 24-hour refresh)",
+            "source": "Naver Stock investor trend + KOSPI close (historical + 24-hour refresh)",
             "updatedAtKst": format_kst_now(),
             "earliestTradingDate": earliest_date,
             "latestTradingDate": latest_date,
@@ -379,8 +397,9 @@ def main() -> None:
     }
 
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    sync_static_copies(project_root, out_path)
 
-    print(f"Updated {out_path}")
+    print(f"Updated {out_path} (and synced dist/streamlit_static)")
     print(
         f"Rows: {len(rows)}, range: {earliest_date} ~ {latest_date}, "
         f"mode: {'bootstrap' if needs_backfill else 'incremental'}"
@@ -389,4 +408,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
