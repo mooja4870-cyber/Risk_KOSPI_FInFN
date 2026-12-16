@@ -6,9 +6,11 @@ import {
   detectConsecutiveSells,
   calculateRiskScore,
   calculateMovingAverages,
+  calculateLiteratureMetrics,
   type EntityKey,
 } from './utils/analysis';
 import StatCards from './components/StatCards';
+import LiteratureMetrics from './components/LiteratureMetrics';
 import RiskScore from './components/RiskScore';
 import ConsecutiveSells from './components/ConsecutiveSells';
 import {
@@ -275,6 +277,11 @@ export default function App() {
   const chartData = useMemo(
     () => calculateMovingAverages(filteredData, selectedEntity),
     [filteredData, selectedEntity]
+  );
+
+  const literatureMetrics = useMemo(
+    () => calculateLiteratureMetrics(filteredData, tradingData, selectedEntity, analyzedEndDate),
+    [filteredData, tradingData, selectedEntity, analyzedEndDate]
   );
 
   const handleAnalyze = () => {
@@ -575,6 +582,9 @@ export default function App() {
                 {/* Stat Cards */}
                 <StatCards stats={stats} entityLabel={currentEntity.label} entityKey={selectedEntity} />
 
+                {/* 5 Literature-Grounded Quantitative Flow Metrics */}
+                <LiteratureMetrics metrics={literatureMetrics} entityLabel={currentEntity.label} />
+
                 {/* Market Interpretation Guide */}
                 <div className="rounded-xl border border-[var(--panel-border)] bg-[var(--panel)] backdrop-blur-sm p-5 shadow-sm">
                   <h3 className="text-[var(--text)] font-bold mb-3 flex items-center gap-2">
@@ -698,7 +708,7 @@ export default function App() {
         {/* Footer */}
         <footer className="mt-12 pt-6 border-t border-gray-800 text-center text-gray-500 text-xs pb-6">
           <p>주가 및 분석 정보는 투자 참고용이며, 투자 수익을 보장하지 않습니다.</p>
-          <p className="mt-1">데이터 출처: {dataSource} | v1.1.0</p>
+          <p className="mt-1">데이터 출처: {dataSource} | v1.3.0</p>
         </footer>
       </div>
     </div>
